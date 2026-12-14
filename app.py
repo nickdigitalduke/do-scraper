@@ -2,12 +2,23 @@ from flask import Flask, render_template, request, jsonify, session, redirect, u
 from flask_login import LoginManager, UserMixin, login_user, login_required, logout_user, current_user
 from werkzeug.security import check_password_hash, generate_password_hash
 import os
+import sys
 import threading
 import json
 import glob
 from script import run_scraper as run_trustoo_scraper
 
 app = Flask(__name__)
+def use_headless():
+    """Headless op de server (geen display); lokaal zichtbaar. Overschrijf met SCRAPER_HEADLESS=1/0."""
+    env = os.environ.get('SCRAPER_HEADLESS')
+    if env is not None:
+        return env.strip().lower() in ('1', 'true', 'yes')
+    if os.environ.get('CHROME_BIN') or os.environ.get('RAILWAY_ENVIRONMENT'):
+        return True
+    return sys.platform.startswith('linux') and not os.environ.get('DISPLAY')
+
+
 app.secret_key = os.environ.get('SECRET_KEY', 'dev-secret-key-change-in-production')
 
 # Login manager
@@ -108,7 +119,7 @@ def run_scraper_thread(url, load_existing=False):
             
             # Maak scraper instance direct aan (altijd Trustoo)
             scraper_instance = TrustooPreciseScraper(
-                headless=False,  # Lokaal: niet headless zodat gebruiker kan zien wat er gebeurt
+                headless=use_headless(),  # Server (geen scherm): headless. Lokaal: zichtbaar
                 load_existing=load_existing,
                 stop_callback=should_stop
             )

@@ -51,6 +51,8 @@ COPY . .
 
 # Stel environment variables in
 ENV CHROME_BIN=/usr/bin/chromium
+ENV CHROMEDRIVER_PATH=/usr/bin/chromedriver
+ENV SCRAPER_HEADLESS=1
 ENV PYTHONUNBUFFERED=1
 
 # Expose poort (Railway zet PORT automatisch)
