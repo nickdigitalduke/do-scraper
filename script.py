@@ -16,7 +16,7 @@ class TrustooPreciseScraper:
         """Initialiseer de scraper voor Trustoo's specifieke structuur."""
         options = webdriver.ChromeOptions()
         if headless:
-            options.add_argument('--headless=new')
+            options.add_argument('--headless')
         options.add_argument('--disable-blink-features=AutomationControlled')
         options.add_experimental_option("excludeSwitches", ["enable-automation"])
         options.add_argument('user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36')
@@ -25,7 +25,6 @@ class TrustooPreciseScraper:
         options.add_argument('--no-sandbox')
         options.add_argument('--disable-dev-shm-usage')
         options.add_argument('--disable-gpu')
-        options.add_argument('--window-size=1920,1080')
         
         # Blokkeer locatie-detectie om te voorkomen dat Trustoo automatisch naar een specifieke locatie navigeert
         options.add_argument('--disable-geolocation')
@@ -34,17 +33,17 @@ class TrustooPreciseScraper:
             "profile.default_content_setting_values.notifications": 2  # Blokkeer notificaties
         })
         
-        # Gebruik webdriver-manager voor automatische Chrome driver installatie
-        # Op Railway, gebruik chromium uit nixpacks
+        # Op Railway/Docker: gebruik systeem-geïnstalleerde chromium + chromedriver
+        # Lokaal: gebruik webdriver-manager als fallback
         chrome_binary = os.environ.get('CHROME_BIN')
         if chrome_binary and os.path.exists(chrome_binary):
             options.binary_location = chrome_binary
-        
-        # Gebruik de systeem-chromedriver als die er is (past bij Chromium in Docker);
-        # anders valt het terug op webdriver-manager
-        driver_path = os.environ.get('CHROMEDRIVER_PATH') or next(
-            (p for p in ('/usr/bin/chromedriver', '/usr/lib/chromium/chromedriver') if os.path.exists(p)), None)
-        service = Service(driver_path or ChromeDriverManager().install())
+
+        system_chromedriver = '/usr/bin/chromedriver'
+        if os.path.exists(system_chromedriver):
+            service = Service(system_chromedriver)
+        else:
+            service = Service(ChromeDriverManager().install())
         self.driver = webdriver.Chrome(service=service, options=options)
         self.wait = WebDriverWait(self.driver, 10)
         self.companies_data = []
@@ -69,7 +68,6 @@ class TrustooPreciseScraper:
             api_key = os.environ.get('AD_HOC_DATA_API_KEY', '52239725-9f5a-4719-94ac-563f789e537b')
             if api_key:
                 self.ad_hoc_api = AdHocDataAPI(api_key=api_key)
-                print("✅ Ad Hoc Data API verbinding actief")
         except Exception as e:
             print(f"⚠️ Ad Hoc Data API niet beschikbaar: {str(e)}")
             print("   Bedrijven worden opgeslagen zonder verrijking.")
@@ -82,7 +80,7 @@ class TrustooPreciseScraper:
             self.existing_urls = set()
             self.existing_keys = set()
             self.companies_data = []
-            print("🆕 Nieuw bestand - geen duplicaatcontrole op basis van oude data")
+            pass  # Nieuw bestand, geen duplicaatcontrole
         
         # Mask automation
         self.driver.execute_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
@@ -174,46 +172,90 @@ class TrustooPreciseScraper:
             except NoSuchElementException:
                 continue
         
-        # 2. Adres - probeer meerdere selectors
+        # 2. Adres - hash-agnostische selectors + regex validatie
         address = "Niet gevonden"
+
+        # Helper: check of tekst lijkt op een Nederlands adres
+        def looks_like_address(text):
+            if not text or ',' not in text or len(text) > 80:
+                return False
+            after_comma = text.split(',')[-1].strip()
+            # Plaatsnaam: kort, geen leestekens
+            if len(after_comma) > 30 or not after_comma:
+                return False
+            if any(c in after_comma for c in '.!?:;'):
+                return False
+            before_comma = text.rsplit(',', 1)[0].strip()
+            # Straatnaam: niet te kort, niet te lang
+            if len(before_comma) < 3 or len(before_comma) > 60:
+                return False
+            return True
+
         address_selectors = [
-            # Nieuwe structuur: adres zit in ellipsis div binnen placeWrapper
+            # Stabiele partial-class selectors (overleven hash-veranderingen)
+            (By.CSS_SELECTOR, "[class*='place'] [class*='ellipsis']"),
+            (By.CSS_SELECTOR, "[class*='Bullets'] [class*='ellipsis']"),
+            (By.CSS_SELECTOR, "[class*='ellipsis']"),
+            # Hash-specifieke selectors als fallback (werken zolang hash geldig is)
             (By.XPATH, ".//div[contains(@class, 'proBullets-module__JgvdTG__list')]//div[contains(@class, 'ellipsis-module__O8e_Ha__ellipsis')]"),
-            # Alternatief: zoek naar div met place icon en dan de tekst ernaast
-            (By.XPATH, ".//div[contains(@class, 'proBullets-module__JgvdTG__list')]//div[contains(@class, 'placeWrapper')]//div[contains(text(), ',')]"),
-            # Origineel: zoek naar div met komma in tekst
-            (By.XPATH, ".//div[contains(@class, 'proBullets-module__JgvdTG__list')]//div[contains(text(), ',')]"),
-            # Meer flexibel
-            (By.XPATH, ".//div[contains(@class, 'proBullets')]//div[contains(text(), ',')]"),
-            # Fallback
-            (By.XPATH, ".//*[contains(text(), ',') and string-length(text()) > 5]"),
+            # Brede fallback: alle tekst-elementen in de card
+            (By.XPATH, ".//div | .//span"),
         ]
-        
+
         for selector_type, selector in address_selectors:
             try:
-                address_element = company_element.find_element(selector_type, selector)
-                address_text = address_element.text.strip()
-                if address_text and ',' in address_text and len(address_text) > 5:
-                    address = address_text
+                elements = company_element.find_elements(selector_type, selector)
+                for elem in elements:
+                    text = elem.text.strip()
+                    if looks_like_address(text):
+                        address = text
+                        break
+                if address != "Niet gevonden":
                     break
             except NoSuchElementException:
                 continue
         
-        # 3. Telefoonnummer - zoek in proBullets
+        # 3. Telefoonnummer - meerdere strategieen voor robuustheid
         phone = "Niet vermeld"
-        try:
-            # Kijk voor een div met telefoonnummer (niet in een link)
-            phone_elements = company_element.find_elements(
-                By.XPATH, 
-                ".//div[contains(@class, 'proBullets-module__JgvdTG__list')]//div[contains(@class, 'underline')]"
-            )
-            for element in phone_elements:
-                text = element.text.strip()
-                if any(char.isdigit() for char in text) and len(text.replace(' ', '')) >= 8:
-                    phone = text
-                    break
-        except Exception:
-            pass
+        # Nederlandse telefoon regex patronen (10 cijfers, diverse formaten)
+        phone_pattern = re.compile(r'(?:0[1-9][\d\s-]{7,12}(?=\s|$)|06[-\s]?\d{2}[-\s]?\d{2}[-\s]?\d{2}[-\s]?\d{2})')
+
+        phone_selectors = [
+            # Strategie 1: Originele selector met partial class matching
+            (By.CSS_SELECTOR, "[class*='proBullets'] [class*='underline']"),
+            # Strategie 2: Exacte class (fallback voor huidige structuur)
+            (By.XPATH, ".//div[contains(@class, 'proBullets-module')]//div[contains(@class, 'underline')]"),
+            # Strategie 3: Tel: links
+            (By.CSS_SELECTOR, "a[href^='tel:']"),
+            # Strategie 4: Alle elementen met telefoonnummer-achtige tekst
+            (By.XPATH, ".//*[contains(text(), '06-') or contains(text(), '06 ')]"),
+        ]
+
+        for selector_type, selector in phone_selectors:
+            if phone != "Niet vermeld":
+                break
+            try:
+                elements = company_element.find_elements(selector_type, selector)
+                for element in elements:
+                    # Check tel: link href
+                    href = element.get_attribute('href') or ''
+                    if href.startswith('tel:'):
+                        phone_num = href.replace('tel:', '').strip()
+                        if phone_pattern.search(phone_num):
+                            phone = phone_num
+                            break
+                    # Check text content
+                    text = element.text.strip()
+                    if text and phone_pattern.search(text):
+                        match = phone_pattern.search(text)
+                        phone = match.group(0)
+                        break
+                    # Fallback: originele logica
+                    elif text and any(char.isdigit() for char in text) and len(text.replace(' ', '').replace('-', '')) >= 8:
+                        phone = text
+                        break
+            except Exception:
+                continue
         
         # 4. TrustScore - zoek het b element met de score
         trust_score = "N/A"
@@ -231,90 +273,69 @@ class TrustooPreciseScraper:
                 "div.score-module__7oD7Ya__stars small span:not(.hidden)"
             )
             reviews_text = reviews_element.text.strip()
-            # Extraheer getal tussen haakjes
-            import re
+            # Extraheer getal tussen haakjes (re is al geimporteerd bovenaan)
             match = re.search(r'\((\d+)\)', reviews_text)
             if match:
                 num_reviews = match.group(1)
         except (NoSuchElementException, AttributeError):
             pass
         
-        # 6. Beschikbaarheid - uit profile labels
-        availability = []
-        try:
-            avail_elements = company_element.find_elements(
-                By.CSS_SELECTOR, 
-                "div.profileLabels-module__6DVY6G__profileLabel span"
-            )
-            for elem in avail_elements:
-                text = elem.text.strip()
-                if text and text not in ["local_offer", "flash_on", "grade"]:
-                    availability.append(text)
-        except NoSuchElementException:
-            pass
-        
-        # 7. Link naar bedrijfspagina (algemeen, niet alleen elektricien)
+        # 6. Link naar bedrijfspagina
+        # Trustoo URL structuur: https://trustoo.nl/[province]/[city]/[category]/[company-slug]/
         profile_url = ""
         try:
-            # Zoek naar link naar profiel (algemeen)
-            link_element = company_element.find_element(By.CSS_SELECTOR, "a[href*='/profiel/'], a[href*='/bedrijf/']")
-            profile_url = link_element.get_attribute('href')
-        except NoSuchElementException:
-            # Fallback: zoek naar elke link die naar een bedrijfspagina lijkt
-            try:
-                links = company_element.find_elements(By.CSS_SELECTOR, "a[href]")
-                for link in links:
-                    href = link.get_attribute('href')
-                    if href and ('/profiel/' in href or '/bedrijf/' in href):
+            links = company_element.find_elements(By.CSS_SELECTOR, "a[href]")
+            for link in links:
+                href = link.get_attribute('href')
+                if href and 'trustoo.nl' in href:
+                    # Check voor nieuwe URL structuur (4+ segmenten: province/city/category/company)
+                    path_segments = href.replace('https://trustoo.nl/', '').replace('http://trustoo.nl/', '').strip('/').split('/')
+                    if len(path_segments) >= 4:
                         profile_url = href
                         break
-            except:
-                pass
-        
-        # 8. Jaren in bedrijf (indien aanwezig)
-        years_in_business = ""
-        try:
-            years_element = company_element.find_element(
-                By.XPATH, 
-                ".//div[contains(@class, 'proBullets-module__JgvdTG__list')]//div[contains(text(), 'jaar in bedrijf')]"
-            )
-            years_in_business = years_element.text.strip()
-        except NoSuchElementException:
+                    # Legacy fallback voor oude /profiel/ of /bedrijf/ URLs
+                    elif '/profiel/' in href or '/bedrijf/' in href:
+                        profile_url = href
+                        break
+        except Exception:
             pass
         
-        # 9. Laatste review datum
-        last_review = ""
-        try:
-            review_element = company_element.find_element(
-                By.CSS_SELECTOR, 
-                "span.proBullets-module__JgvdTG__lastReviewDate"
-            )
-            last_review = review_element.text.strip()
-        except NoSuchElementException:
-            pass
-        
-        # 10. Korte beschrijving
-        description = ""
-        try:
-            desc_element = company_element.find_element(
-                By.CSS_SELECTOR, 
-                "div[style*='-webkit-line-clamp:2'] p"
-            )
-            description = desc_element.text.strip()
-        except NoSuchElementException:
-            pass
-        
+        # 7. Google Search URLs
+        # Stad uit adres: alleen het deel na de LAATSTE komma, max 30 tekens (voorkomt beschrijvingstekst)
+        city = ''
+        if address and address != "Niet gevonden" and ',' in address:
+            candidate = address.split(',')[-1].strip()
+            if len(candidate) <= 30 and not any(c in candidate for c in '.!?'):
+                city = candidate
+
+        # Bedrijfsnaam: alleen strippen als er " - " staat (met spaties), zodat "HBO-Elektro" heel blijft
+        clean_name = name
+        if name and name != "Niet gevonden":
+            clean_name = re.sub(r'\s+-\s+[^-]+$', '', name).strip()
+
+        # URL 1: bedrijfsnaam + plaats
+        search_parts = [p for p in [clean_name, city] if p]
+        google_search_url = 'https://www.google.com/search?q=' + '+'.join(p.replace(' ', '+') for p in search_parts) if search_parts else ''
+
+        # URL 2: vakgebied + plaats (vakgebied uit ProfielURL)
+        vakgebied = ''
+        if profile_url:
+            segments = profile_url.replace('https://trustoo.nl/', '').replace('http://trustoo.nl/', '').strip('/').split('/')
+            if len(segments) >= 3:
+                vakgebied = segments[2]
+        vakgebied_parts = [p for p in [vakgebied, city] if p]
+        google_search_vakgebied = 'https://www.google.com/search?q=' + '+'.join(p.replace(' ', '+') for p in vakgebied_parts) if vakgebied_parts else ''
+
         return {
             'Naam': name,
             'Adres': address,
             'Telefoon': phone,
+            'Website': '',
             'TrustScore': trust_score,
             'AantalReviews': num_reviews,
-            'Beschikbaarheid': ', '.join(availability) if availability else "Niet vermeld",
             'ProfielURL': profile_url,
-            'JarenInBedrijf': years_in_business,
-            'LaatsteReview': last_review,
-            'Beschrijving': description[:200] + "..." if len(description) > 200 else description
+            'GoogleSearchURL': google_search_url,
+            'GoogleSearchVakgebied': google_search_vakgebied,
         }
     
     def click_show_more(self, max_clicks=None):
@@ -806,13 +827,8 @@ class TrustooPreciseScraper:
                         print(f"⚠️ Fout bij tussentijds opslaan: {save_err}")
                         import traceback
                         print(f"Traceback: {traceback.format_exc()}")
-                    # SLUIT BROWSER DIRECT BIJ STOPPEN
-                    try:
-                        if self.driver:
-                            self.driver.quit()
-                            print("🔒 Browser gesloten")
-                    except:
-                        pass
+                    # Browser NIET sluiten hier - Fase 2 (profielpagina's) heeft de browser nog nodig
+                    # Browser wordt gesloten door close() na Fase 2
                     # Break uit de loop
                     break
                 consecutive_failures += 1
@@ -823,7 +839,7 @@ class TrustooPreciseScraper:
                 continue
         
         return self.companies_data
-    
+
     def _collect_companies_from_page(self, silent=False):
         """Verzamel bedrijven van de huidige pagina."""
         try:
@@ -918,8 +934,9 @@ class TrustooPreciseScraper:
             
             added_count = 0
             skipped_count = 0
-            
-            for container in company_containers:
+            total_containers = len(company_containers)
+
+            for progress_idx, container in enumerate(company_containers, 1):
                 # Check of stoppen is aangevraagd tijdens verzamelen
                 if self.stop_callback and self.stop_callback():
                     raise Exception("STOP_REQUESTED")
@@ -962,6 +979,50 @@ class TrustooPreciseScraper:
                             skip_reason = "geen identifier beschikbaar"
                     
                     if is_new:
+                        display_naam = company_info.get('Naam', 'Geen naam')[:40]
+
+                        # Bezoek profielpagina in nieuw tabblad voor adres, telefoon, website
+                        if company_info.get('ProfielURL'):
+                            try:
+                                profile_data = self._scrape_profile_in_new_tab(company_info['ProfielURL'])
+                                if profile_data['Adres']:
+                                    company_info['Adres'] = profile_data['Adres']
+                                if profile_data['Telefoon']:
+                                    company_info['Telefoon'] = profile_data['Telefoon']
+                                if profile_data['Website']:
+                                    company_info['Website'] = profile_data['Website']
+
+                                # Herbereken Google Search URLs met het (betere) profiel-adres
+                                new_address = company_info['Adres']
+                                city = ''
+                                if new_address and new_address != "Niet gevonden" and ',' in new_address:
+                                    candidate = new_address.split(',')[-1].strip()
+                                    if len(candidate) <= 30 and not any(c in candidate for c in '.!?'):
+                                        city = candidate
+
+                                clean_name = company_info.get('Naam', '')
+                                if clean_name and clean_name != "Niet gevonden":
+                                    clean_name = re.sub(r'\s+-\s+[^-]+$', '', clean_name).strip()
+
+                                search_parts = [p for p in [clean_name, city] if p]
+                                company_info['GoogleSearchURL'] = (
+                                    'https://www.google.com/search?q=' + '+'.join(p.replace(' ', '+') for p in search_parts)
+                                    if search_parts else ''
+                                )
+
+                                vakgebied = ''
+                                segments = company_info['ProfielURL'].replace('https://trustoo.nl/', '').replace('http://trustoo.nl/', '').strip('/').split('/')
+                                if len(segments) >= 3:
+                                    vakgebied = segments[2]
+                                vakgebied_parts = [p for p in [vakgebied, city] if p]
+                                company_info['GoogleSearchVakgebied'] = (
+                                    'https://www.google.com/search?q=' + '+'.join(p.replace(' ', '+') for p in vakgebied_parts)
+                                    if vakgebied_parts else ''
+                                )
+                            except Exception as e:
+                                if not silent:
+                                    print(f"   ⚠️ Profiel ophalen mislukt: {str(e)[:50]}")
+
                         # Verrijk met Ad Hoc Data API direct na scrapen
                         if self.ad_hoc_api:
                             try:
@@ -969,7 +1030,7 @@ class TrustooPreciseScraper:
                             except Exception as e:
                                 if not silent:
                                     print(f"   ⚠️ Verrijking mislukt voor {company_info.get('Naam', 'Onbekend')}: {str(e)[:50]}")
-                        
+
                         self.companies_data.append(company_info)
                         # Update de sets direct (veel sneller!)
                         if company_info.get('ProfielURL'):
@@ -979,14 +1040,15 @@ class TrustooPreciseScraper:
                         if naam or adres:  # Alleen toevoegen als er data is
                             self.existing_keys.add((naam, adres))
                         added_count += 1
-                        
-                        # Alleen tonen als niet silent
-                        if not silent:
-                            display_naam = company_info.get('Naam', 'Geen naam')[:50]
-                            score = company_info.get('TrustScore', 'N/A')
-                            reviews = company_info.get('AantalReviews', '0')
-                            verrijkt = "✓" if company_info.get('AdHocData_Verrijkt') == 'Ja' else "○"
-                            print(f"{verrijkt} {display_naam} (Score: {score}, Reviews: {reviews})")
+
+                        # Altijd resultaat tonen (voor live terminal updates)
+                        adres_display = company_info.get('Adres', '')
+                        if adres_display and adres_display != 'Niet gevonden':
+                            adres_display = f" | {adres_display}"
+                        else:
+                            adres_display = ""
+                        website_display = " | Web ✓" if company_info.get('Website') else ""
+                        print(f"✓ [{progress_idx}/{total_containers}] {display_naam}{adres_display}{website_display}")
                     else:
                         skipped_count += 1
                         if not silent and skip_reason:
@@ -1020,6 +1082,100 @@ class TrustooPreciseScraper:
                 raise
             print(f"   ⚠️  Fout bij verzamelen bedrijven: {str(e)[:80]}")
     
+    def _scrape_profile_in_new_tab(self, profile_url):
+        """Open profielpagina in nieuw tabblad, haal adres/telefoon/website op, sluit tabblad."""
+        result = {'Adres': None, 'Telefoon': None, 'Website': None}
+        original_window = self.driver.current_window_handle
+
+        try:
+            # Open profiel in nieuw tabblad
+            self.driver.execute_script("window.open(arguments[0], '_blank');", profile_url)
+            self.driver.switch_to.window(self.driver.window_handles[-1])
+            time.sleep(random.uniform(1.5, 2.5))
+
+            # Wacht tot pagina geladen is
+            try:
+                self.wait.until(lambda d: d.execute_script("return document.readyState") == "complete")
+            except:
+                pass
+
+            # 1. Adres: zoek "place" icoon → tekst in volgende span
+            try:
+                addr_elements = self.driver.find_elements(
+                    By.XPATH,
+                    "//i[text()='place']/following-sibling::span"
+                )
+                for elem in addr_elements:
+                    text = elem.text.strip()
+                    if text and ',' in text and len(text) > 5 and len(text) < 80:
+                        result['Adres'] = text
+                        break
+            except:
+                pass
+
+            # Adres fallback: div.line-clamp naast place icoon
+            if not result['Adres']:
+                try:
+                    clamp_elements = self.driver.find_elements(
+                        By.CSS_SELECTOR, "div[class*='line-clamp']"
+                    )
+                    for elem in clamp_elements:
+                        text = elem.text.strip()
+                        if text and ',' in text and len(text) > 5 and len(text) < 80:
+                            try:
+                                parent = elem.find_element(By.XPATH, "./ancestor::div[contains(@class,'grid')]")
+                                if parent.find_elements(By.XPATH, ".//i[text()='place']"):
+                                    result['Adres'] = text
+                                    break
+                            except:
+                                pass
+                except:
+                    pass
+
+            # 2. Telefoon: zoek phone icoon → tekst in volgende span
+            try:
+                phone_elements = self.driver.find_elements(
+                    By.XPATH,
+                    "//i[text()='phone']/following-sibling::span"
+                )
+                for elem in phone_elements:
+                    text = elem.text.strip()
+                    if text:
+                        phone_text = re.sub(r'^Bel\s+', '', text).strip()
+                        if phone_text and any(c.isdigit() for c in phone_text):
+                            result['Telefoon'] = phone_text
+                            break
+            except:
+                pass
+
+            # 3. Website: zoek <a> met "language" icoon (Bekijk website)
+            try:
+                website_links = self.driver.find_elements(
+                    By.XPATH,
+                    "//i[text()='language']/ancestor::a"
+                )
+                for link in website_links:
+                    href = link.get_attribute('href')
+                    if href and 'trustoo.nl' not in href:
+                        clean_url = re.sub(r'[?&]utm_source=trustoo', '', href).rstrip('?')
+                        result['Website'] = clean_url
+                        break
+            except:
+                pass
+
+        except Exception as e:
+            print(f"   ⚠️ Fout bij profiel: {str(e)[:50]}")
+        finally:
+            # Sluit tabblad en ga terug naar lijstpagina
+            try:
+                if len(self.driver.window_handles) > 1:
+                    self.driver.close()
+                self.driver.switch_to.window(original_window)
+            except:
+                pass
+
+        return result
+
     def accept_cookies(self):
         """Accepteer cookie melding."""
         try:
@@ -1056,9 +1212,9 @@ class TrustooPreciseScraper:
         
         # Maak kolommen leesbaarder - voeg Ad Hoc Data velden toe
         column_order = [
-            'Naam', 'Adres', 'Telefoon', 'Email', 'Website', 'Contactpersoon',
-            'TrustScore', 'AantalReviews', 'Beschikbaarheid', 'JarenInBedrijf', 
-            'LaatsteReview', 'SBI_Code', 'Beschrijving', 'ProfielURL', 'AdHocData_Verrijkt'
+            'Naam', 'Adres', 'Telefoon', 'Website',
+            'TrustScore', 'AantalReviews', 'ProfielURL',
+            'GoogleSearchURL', 'GoogleSearchVakgebied', 'AdHocData_Verrijkt'
         ]
         
         # Alleen kolommen die bestaan

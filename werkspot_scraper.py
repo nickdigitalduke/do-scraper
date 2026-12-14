@@ -18,7 +18,7 @@ class WerkspotScraper:
         """Initialiseer de scraper voor Werkspot."""
         options = webdriver.ChromeOptions()
         if headless:
-            options.add_argument('--headless=new')
+            options.add_argument('--headless')
         options.add_argument('--disable-blink-features=AutomationControlled')
         options.add_experimental_option("excludeSwitches", ["enable-automation"])
         options.add_argument('user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36')
@@ -27,7 +27,6 @@ class WerkspotScraper:
         options.add_argument('--no-sandbox')
         options.add_argument('--disable-dev-shm-usage')
         options.add_argument('--disable-gpu')
-        options.add_argument('--window-size=1920,1080')
         
         # Blokkeer locatie-detectie
         options.add_argument('--disable-geolocation')
@@ -42,11 +41,7 @@ class WerkspotScraper:
         if chrome_binary and os.path.exists(chrome_binary):
             options.binary_location = chrome_binary
         
-        # Gebruik de systeem-chromedriver als die er is (past bij Chromium in Docker);
-        # anders valt het terug op webdriver-manager
-        driver_path = os.environ.get('CHROMEDRIVER_PATH') or next(
-            (p for p in ('/usr/bin/chromedriver', '/usr/lib/chromium/chromedriver') if os.path.exists(p)), None)
-        service = Service(driver_path or ChromeDriverManager().install())
+        service = Service(ChromeDriverManager().install())
         self.driver = webdriver.Chrome(service=service, options=options)
         self.wait = WebDriverWait(self.driver, 10)
         self.companies_data = []

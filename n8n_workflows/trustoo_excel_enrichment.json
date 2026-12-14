@@ -1,0 +1,499 @@
+{
+  "name": "Trustoo Excel Enrichment",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "enrich-excel",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "id": "webhook-trigger",
+      "name": "Receive Excel",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [250, 300],
+      "webhookId": "enrich-excel"
+    },
+    {
+      "parameters": {
+        "operation": "toJson",
+        "options": {
+          "headerRow": true,
+          "sheetName": {
+            "mode": "list",
+            "value": ""
+          }
+        }
+      },
+      "id": "read-excel",
+      "name": "Read Excel",
+      "type": "n8n-nodes-base.spreadsheetFile",
+      "typeVersion": 4.5,
+      "position": [450, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse adres naar city voor elk bedrijf\nconst items = $input.all();\n\nreturn items.map(item => {\n  const data = item.json;\n  const address = data.Adres || '';\n  let city = null;\n  let street = null;\n  let houseNumber = null;\n  \n  // Parse address: \"Straatnaam 123, Plaatsnaam\"\n  if (address.includes(',')) {\n    const parts = address.split(',');\n    \n    // Laatste deel is de stad (verwijder postcode indien aanwezig)\n    city = parts[parts.length - 1].trim();\n    city = city.replace(/\\b[1-9]\\d{3}\\s*[A-Z]{2}\\b/gi, '').trim();\n    \n    // Eerste deel is straat + huisnummer\n    const streetPart = parts[0].trim();\n    const match = streetPart.match(/^(.+?)\\s+(\\d+[a-zA-Z0-9\\-]*)$/);\n    if (match) {\n      street = match[1].trim();\n      houseNumber = match[2];\n    } else {\n      street = streetPart;\n    }\n  }\n  \n  return {\n    json: {\n      ...data,\n      _parsed_city: city,\n      _parsed_street: street,\n      _parsed_house_number: houseNumber,\n      _row_index: items.indexOf(item)\n    }\n  };\n});"
+      },
+      "id": "parse-addresses",
+      "name": "Parse All Addresses",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [650, 300]
+    },
+    {
+      "parameters": {
+        "batchSize": 1,
+        "options": {}
+      },
+      "id": "loop-companies",
+      "name": "Loop Companies",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [850, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.adhocdata.nl/query/nl-basis/1.0",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"Action\": \"Get\",\n  \"Take\": 5,\n  \"Fields\": [\"EMAIL\", \"URL\", \"TELNR\", \"MOBIEL\", \"CPVOORL\", \"CPTUSSENV\", \"CPACHTER\", \"CPFUNCTIE\", \"SBIHOOFDACT\", \"OMSHOOFDACT\", \"RECHTSVORM\", \"AANTALWP\"],\n  \"Conditions\": [\n    {\"Field\": \"FANAAM\", \"Type\": \"CONTAINS\", \"Value\": \"{{ $json.Naam }}\"},\n    {\"Field\": \"PLAATS\", \"Type\": \"IS\", \"Value\": \"{{ $json._parsed_city }}\"}\n  ]\n}",
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "json"
+            }
+          },
+          "timeout": 15000
+        }
+      },
+      "id": "adhoc-api",
+      "name": "Ad Hoc Data API",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1050, 300],
+      "continueOnFail": true,
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "adhoc-cred",
+          "name": "Ad Hoc Data API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "check-results",
+              "leftValue": "={{ $json.response?.data?.length }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "check-adhoc",
+      "name": "Ad Hoc Found?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1250, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Extract enrichment data from Ad Hoc Data\nconst loopData = $('Loop Companies').item.json;\nconst adhocResult = $input.item.json.response?.data?.[0] || {};\n\n// Combine contact person\nconst voorl = adhocResult.CPVOORL || '';\nconst tussen = adhocResult.CPTUSSENV || '';\nconst achter = adhocResult.CPACHTER || '';\nconst contact = [voorl, tussen, achter].filter(p => p).join(' ').trim();\n\n// Build website\nlet website = adhocResult.URL || '';\nif (website && !website.startsWith('http')) {\n  website = 'http://' + website;\n}\n\nreturn {\n  // Original data\n  Naam: loopData.Naam,\n  Adres: loopData.Adres,\n  Telefoon: loopData.Telefoon || adhocResult.TELNR || '',\n  TrustScore: loopData.TrustScore,\n  AantalReviews: loopData.AantalReviews,\n  Beschikbaarheid: loopData.Beschikbaarheid,\n  JarenInBedrijf: loopData.JarenInBedrijf,\n  LaatsteReview: loopData.LaatsteReview,\n  Beschrijving: loopData.Beschrijving,\n  ProfielURL: loopData.ProfielURL,\n  \n  // Enriched data\n  Email: adhocResult.EMAIL || '',\n  Website: website,\n  Mobiel: adhocResult.MOBIEL || '',\n  Contactpersoon: contact,\n  Contactpersoon_Functie: adhocResult.CPFUNCTIE || '',\n  SBI_Code: adhocResult.SBIHOOFDACT || '',\n  SBI_Omschrijving: adhocResult.OMSHOOFDACT || '',\n  Rechtsvorm: adhocResult.RECHTSVORM || '',\n  Aantal_Werknemers: adhocResult.AANTALWP || '',\n  \n  // Meta\n  AdHocData_Verrijkt: 'Ja',\n  Verrijking_Bron: 'Ad Hoc Data'\n};"
+      },
+      "id": "extract-adhoc",
+      "name": "Extract Ad Hoc Data",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1450, 200]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "https://maps.googleapis.com/maps/api/place/findplacefromtext/json",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpQueryAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "input",
+              "value": "={{ $('Loop Companies').item.json.Naam }} {{ $('Loop Companies').item.json._parsed_city }}"
+            },
+            {
+              "name": "inputtype",
+              "value": "textquery"
+            },
+            {
+              "name": "fields",
+              "value": "formatted_phone_number,website,name"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "google-api",
+      "name": "Google Places API",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1450, 400],
+      "continueOnFail": true,
+      "credentials": {
+        "httpQueryAuth": {
+          "id": "google-cred",
+          "name": "Google Places API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "check-google",
+              "leftValue": "={{ $json.candidates?.length }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "check-google",
+      "name": "Google Found?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1650, 400]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Extract from Google Places\nconst loopData = $('Loop Companies').item.json;\nconst googleResult = $input.item.json.candidates?.[0] || {};\n\nreturn {\n  // Original data\n  Naam: loopData.Naam,\n  Adres: loopData.Adres,\n  Telefoon: loopData.Telefoon || googleResult.formatted_phone_number || '',\n  TrustScore: loopData.TrustScore,\n  AantalReviews: loopData.AantalReviews,\n  Beschikbaarheid: loopData.Beschikbaarheid,\n  JarenInBedrijf: loopData.JarenInBedrijf,\n  LaatsteReview: loopData.LaatsteReview,\n  Beschrijving: loopData.Beschrijving,\n  ProfielURL: loopData.ProfielURL,\n  \n  // Limited enriched data from Google\n  Email: '',\n  Website: googleResult.website || '',\n  Mobiel: '',\n  Contactpersoon: '',\n  Contactpersoon_Functie: '',\n  SBI_Code: '',\n  SBI_Omschrijving: '',\n  Rechtsvorm: '',\n  Aantal_Werknemers: '',\n  \n  // Meta\n  AdHocData_Verrijkt: 'Nee (Google fallback)',\n  Verrijking_Bron: 'Google Places'\n};"
+      },
+      "id": "extract-google",
+      "name": "Extract Google Data",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1850, 350]
+    },
+    {
+      "parameters": {
+        "jsCode": "// No enrichment found\nconst loopData = $('Loop Companies').item.json;\n\nreturn {\n  // Original data only\n  Naam: loopData.Naam,\n  Adres: loopData.Adres,\n  Telefoon: loopData.Telefoon || '',\n  TrustScore: loopData.TrustScore,\n  AantalReviews: loopData.AantalReviews,\n  Beschikbaarheid: loopData.Beschikbaarheid,\n  JarenInBedrijf: loopData.JarenInBedrijf,\n  LaatsteReview: loopData.LaatsteReview,\n  Beschrijving: loopData.Beschrijving,\n  ProfielURL: loopData.ProfielURL,\n  \n  // Empty enriched fields\n  Email: '',\n  Website: '',\n  Mobiel: '',\n  Contactpersoon: '',\n  Contactpersoon_Functie: '',\n  SBI_Code: '',\n  SBI_Omschrijving: '',\n  Rechtsvorm: '',\n  Aantal_Werknemers: '',\n  \n  // Meta\n  AdHocData_Verrijkt: 'Nee',\n  Verrijking_Bron: 'Geen'\n};"
+      },
+      "id": "no-enrichment",
+      "name": "No Enrichment",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1850, 500]
+    },
+    {
+      "parameters": {
+        "mode": "combine",
+        "mergeByFields": {
+          "values": []
+        },
+        "options": {}
+      },
+      "id": "merge-enriched",
+      "name": "Merge Enriched",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [2050, 300]
+    },
+    {
+      "parameters": {
+        "amount": 500
+      },
+      "id": "wait-rate-limit",
+      "name": "Wait 0.5s",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [2250, 300],
+      "webhookId": "wait-rate"
+    },
+    {
+      "parameters": {
+        "loopScoped": false
+      },
+      "id": "back-to-loop",
+      "name": "Back to Loop",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [2450, 300]
+    },
+    {
+      "parameters": {
+        "operation": "toFile",
+        "fileFormat": "xlsx",
+        "options": {
+          "fileName": "trustoo_verrijkt.xlsx",
+          "sheetName": "Bedrijven"
+        }
+      },
+      "id": "create-excel",
+      "name": "Create Excel",
+      "type": "n8n-nodes-base.spreadsheetFile",
+      "typeVersion": 4.5,
+      "position": [2650, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "binary",
+        "responseBinaryPropertyName": "data",
+        "options": {
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Content-Disposition",
+                "value": "attachment; filename=\"trustoo_verrijkt.xlsx\""
+              }
+            ]
+          }
+        }
+      },
+      "id": "respond-excel",
+      "name": "Return Excel",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [2850, 300]
+    }
+  ],
+  "connections": {
+    "Receive Excel": {
+      "main": [
+        [
+          {
+            "node": "Read Excel",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Excel": {
+      "main": [
+        [
+          {
+            "node": "Parse All Addresses",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse All Addresses": {
+      "main": [
+        [
+          {
+            "node": "Loop Companies",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Loop Companies": {
+      "main": [
+        [
+          {
+            "node": "Ad Hoc Data API",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Create Excel",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ad Hoc Data API": {
+      "main": [
+        [
+          {
+            "node": "Ad Hoc Found?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ad Hoc Found?": {
+      "main": [
+        [
+          {
+            "node": "Extract Ad Hoc Data",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Google Places API",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Ad Hoc Data": {
+      "main": [
+        [
+          {
+            "node": "Merge Enriched",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Google Places API": {
+      "main": [
+        [
+          {
+            "node": "Google Found?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Google Found?": {
+      "main": [
+        [
+          {
+            "node": "Extract Google Data",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "No Enrichment",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Google Data": {
+      "main": [
+        [
+          {
+            "node": "Merge Enriched",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "No Enrichment": {
+      "main": [
+        [
+          {
+            "node": "Merge Enriched",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge Enriched": {
+      "main": [
+        [
+          {
+            "node": "Wait 0.5s",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait 0.5s": {
+      "main": [
+        [
+          {
+            "node": "Back to Loop",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Back to Loop": {
+      "main": [
+        [
+          {
+            "node": "Loop Companies",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create Excel": {
+      "main": [
+        [
+          {
+            "node": "Return Excel",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": [
+    {
+      "name": "Trustoo"
+    },
+    {
+      "name": "Enrichment"
+    }
+  ],
+  "pinData": {}
+}

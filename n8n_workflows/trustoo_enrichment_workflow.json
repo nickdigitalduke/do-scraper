@@ -1,0 +1,392 @@
+{
+  "name": "Trustoo Data Enrichment",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "enrich-trustoo",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "webhook-trigger",
+      "name": "Webhook Trigger",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [250, 300],
+      "webhookId": "trustoo-enrichment"
+    },
+    {
+      "parameters": {
+        "operation": "fromJson",
+        "jsonInput": "={{ $json.body.companies }}",
+        "options": {}
+      },
+      "id": "parse-input",
+      "name": "Parse Companies",
+      "type": "n8n-nodes-base.itemLists",
+      "typeVersion": 3,
+      "position": [450, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse adres naar city\nconst address = $input.item.json.Adres || '';\nlet city = null;\n\nif (address.includes(',')) {\n  const parts = address.split(',');\n  city = parts[parts.length - 1].trim();\n  // Verwijder eventuele postcode\n  city = city.replace(/\\b[1-9]\\d{3}\\s*[A-Z]{2}\\b/gi, '').trim();\n}\n\nreturn {\n  ...($input.item.json),\n  parsed_city: city,\n  enrichment_source: null,\n  enrichment_status: 'pending'\n};"
+      },
+      "id": "parse-address",
+      "name": "Parse Address",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [650, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.adhocdata.nl/query/nl-basis/1.0",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"Action\": \"Get\",\n  \"Take\": 5,\n  \"Fields\": [\"EMAIL\", \"URL\", \"TELNR\", \"MOBIEL\", \"CPVOORL\", \"CPTUSSENV\", \"CPACHTER\", \"SBIHOOFDACT\", \"OMSHOOFDACT\", \"RECHTSVORM\"],\n  \"Conditions\": [\n    {\"Field\": \"FANAAM\", \"Type\": \"CONTAINS\", \"Value\": \"{{ $json.Naam }}\"},\n    {\"Field\": \"PLAATS\", \"Type\": \"IS\", \"Value\": \"{{ $json.parsed_city }}\"}\n  ]\n}",
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "json"
+            }
+          },
+          "timeout": 15000
+        }
+      },
+      "id": "adhoc-data-api",
+      "name": "Ad Hoc Data API",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [850, 300],
+      "continueOnFail": true,
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "adhoc-data-cred",
+          "name": "Ad Hoc Data API Key"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "has-results",
+              "leftValue": "={{ $json.response?.data?.length }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "check-adhoc-result",
+      "name": "Ad Hoc Found?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1050, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Extract data from Ad Hoc Data response\nconst original = $('Parse Address').item.json;\nconst adhocData = $input.item.json.response?.data?.[0] || {};\n\n// Combine contact person parts\nconst voorl = adhocData.CPVOORL || '';\nconst tussen = adhocData.CPTUSSENV || '';\nconst achter = adhocData.CPACHTER || '';\nconst contactPerson = [voorl, tussen, achter].filter(p => p).join(' ').trim();\n\n// Build website URL\nlet website = adhocData.URL || '';\nif (website && !website.startsWith('http')) {\n  website = 'http://' + website;\n}\n\nreturn {\n  // Original fields\n  Naam: original.Naam,\n  Adres: original.Adres,\n  Telefoon: original.Telefoon || adhocData.TELNR || '',\n  TrustScore: original.TrustScore,\n  AantalReviews: original.AantalReviews,\n  ProfielURL: original.ProfielURL,\n  \n  // Enriched fields\n  Email: adhocData.EMAIL || '',\n  Website: website,\n  Mobiel: adhocData.MOBIEL || '',\n  Contactpersoon: contactPerson,\n  SBI_Code: adhocData.SBIHOOFDACT || '',\n  SBI_Omschrijving: adhocData.OMSHOOFDACT || '',\n  Rechtsvorm: adhocData.RECHTSVORM || '',\n  \n  // Meta\n  enrichment_source: 'Ad Hoc Data',\n  enrichment_status: 'success'\n};"
+      },
+      "id": "extract-adhoc-data",
+      "name": "Extract Ad Hoc Data",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1250, 200]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "https://maps.googleapis.com/maps/api/place/findplacefromtext/json",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpQueryAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "input",
+              "value": "={{ $('Parse Address').item.json.Naam }} {{ $('Parse Address').item.json.parsed_city }}"
+            },
+            {
+              "name": "inputtype",
+              "value": "textquery"
+            },
+            {
+              "name": "fields",
+              "value": "formatted_phone_number,website,name,formatted_address"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "json"
+            }
+          },
+          "timeout": 10000
+        }
+      },
+      "id": "google-places-api",
+      "name": "Google Places Fallback",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1250, 400],
+      "continueOnFail": true,
+      "credentials": {
+        "httpQueryAuth": {
+          "id": "google-api-cred",
+          "name": "Google Places API Key"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "has-google-results",
+              "leftValue": "={{ $json.candidates?.length }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "check-google-result",
+      "name": "Google Found?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1450, 400]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Extract data from Google Places response\nconst original = $('Parse Address').item.json;\nconst googleData = $input.item.json.candidates?.[0] || {};\n\nreturn {\n  // Original fields\n  Naam: original.Naam,\n  Adres: original.Adres,\n  Telefoon: original.Telefoon || googleData.formatted_phone_number || '',\n  TrustScore: original.TrustScore,\n  AantalReviews: original.AantalReviews,\n  ProfielURL: original.ProfielURL,\n  \n  // Enriched fields (limited from Google)\n  Email: '',\n  Website: googleData.website || '',\n  Mobiel: '',\n  Contactpersoon: '',\n  SBI_Code: '',\n  SBI_Omschrijving: '',\n  Rechtsvorm: '',\n  \n  // Meta\n  enrichment_source: 'Google Places',\n  enrichment_status: 'partial'\n};"
+      },
+      "id": "extract-google-data",
+      "name": "Extract Google Data",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1650, 350]
+    },
+    {
+      "parameters": {
+        "jsCode": "// No enrichment found - return original data\nconst original = $('Parse Address').item.json;\n\nreturn {\n  Naam: original.Naam,\n  Adres: original.Adres,\n  Telefoon: original.Telefoon || '',\n  TrustScore: original.TrustScore,\n  AantalReviews: original.AantalReviews,\n  ProfielURL: original.ProfielURL,\n  \n  Email: '',\n  Website: '',\n  Mobiel: '',\n  Contactpersoon: '',\n  SBI_Code: '',\n  SBI_Omschrijving: '',\n  Rechtsvorm: '',\n  \n  enrichment_source: 'none',\n  enrichment_status: 'not_found'\n};"
+      },
+      "id": "no-enrichment",
+      "name": "No Enrichment",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1650, 500]
+    },
+    {
+      "parameters": {},
+      "id": "merge-results",
+      "name": "Merge Results",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [1850, 300],
+      "mode": "combine",
+      "mergeByFields": {
+        "values": []
+      },
+      "options": {}
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { success: true, enriched_count: $input.all().length, companies: $input.all().map(i => i.json) } }}",
+        "options": {}
+      },
+      "id": "respond-webhook",
+      "name": "Respond to Webhook",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [2050, 300]
+    }
+  ],
+  "connections": {
+    "Webhook Trigger": {
+      "main": [
+        [
+          {
+            "node": "Parse Companies",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Companies": {
+      "main": [
+        [
+          {
+            "node": "Parse Address",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Address": {
+      "main": [
+        [
+          {
+            "node": "Ad Hoc Data API",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ad Hoc Data API": {
+      "main": [
+        [
+          {
+            "node": "Ad Hoc Found?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ad Hoc Found?": {
+      "main": [
+        [
+          {
+            "node": "Extract Ad Hoc Data",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Google Places Fallback",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Ad Hoc Data": {
+      "main": [
+        [
+          {
+            "node": "Merge Results",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Google Places Fallback": {
+      "main": [
+        [
+          {
+            "node": "Google Found?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Google Found?": {
+      "main": [
+        [
+          {
+            "node": "Extract Google Data",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "No Enrichment",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Google Data": {
+      "main": [
+        [
+          {
+            "node": "Merge Results",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "No Enrichment": {
+      "main": [
+        [
+          {
+            "node": "Merge Results",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge Results": {
+      "main": [
+        [
+          {
+            "node": "Respond to Webhook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": [
+    {
+      "name": "Trustoo",
+      "createdAt": "2024-01-01T00:00:00.000Z",
+      "updatedAt": "2024-01-01T00:00:00.000Z"
+    }
+  ],
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": false,
+    "instanceId": "trustoo-scraper"
+  }
+}
